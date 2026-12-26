@@ -4,9 +4,20 @@
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
+#include <cstdio>
+#include <functional>
 #include <memory>
+#include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
+#ifdef _WIN32
+#include <direct.h>
+#else
+#include <sys/stat.h>
+#endif
 #include "../dxvk/dxvk_format.h"
 #include "util_env.h"
 #include "util_bc_decode.h"
@@ -286,6 +297,254 @@ namespace dxvk::util {
    * \param [out] dstData       Destination ASTC data
    * \param [in] dstRowPitch    Destination row pitch in bytes (0 = derive)
    */
+  namespace astc_accel {
+
+    inline uint64_t fnv1aUpdate(uint64_t h, const void* data, size_t len) {
+      const uint8_t* p = static_cast<const uint8_t*>(data);
+      for (size_t i = 0; i < len; i++) {
+        h ^= p[i];
+        h *= 1099511628211ULL;
+      }
+      return h;
+    }
+
+    inline void makeDir(const std::string& path) {
+#ifdef _WIN32
+      _mkdir(path.c_str());
+#else
+      mkdir(path.c_str(), 0755);
+#endif
+    }
+
+    inline std::string getCacheRoot() {
+      std::string mode = env::getEnvVar("PANDXVK_ASTC_CACHE");
+      if (mode == "0")
+        return std::string();
+
+      std::string dir = env::getEnvVar("PANDXVK_ASTC_CACHE_DIR");
+      if (dir.empty()) {
+        std::string stateDir = env::getEnvVar("DXVK_STATE_CACHE_PATH");
+        if (!stateDir.empty())
+          dir = stateDir + "/astc-cache";
+      }
+      if (dir.empty()) {
+        std::string localApp = env::getEnvVar("LOCALAPPDATA");
+        if (!localApp.empty())
+          dir = localApp + "/pandxvk-astc-cache";
+      }
+      if (dir.empty())
+        dir = "pandxvk-astc-cache";
+
+      makeDir(dir);
+      return dir;
+    }
+
+    inline std::string cacheRoot() {
+      static const std::string root = getCacheRoot();
+      return root;
+    }
+
+    inline bool readCached(uint64_t hash, uint32_t blockWidth, uint32_t blockHeight,
+                           uint8_t* dstData, VkDeviceSize dstRowPitch) {
+      const std::string root = cacheRoot();
+      if (root.empty())
+        return false;
+
+      char rel[64];
+      std::snprintf(rel, sizeof(rel), "/%02x/%016llx.astc",
+        static_cast<unsigned>((hash >> 56) & 0xFF),
+        static_cast<unsigned long long>(hash));
+
+      FILE* f = std::fopen((root + rel).c_str(), "rb");
+      if (!f)
+        return false;
+
+      struct Header {
+        uint32_t magic;
+        uint32_t blockWidth;
+        uint32_t blockHeight;
+        uint32_t version;
+      } hdr;
+
+      const size_t rowBytes = static_cast<size_t>(blockWidth) * 16;
+      bool ok = std::fread(&hdr, sizeof(hdr), 1, f) == 1
+             && hdr.magic == 0x31414E50u /* "PNA1" */
+             && hdr.version == 1u
+             && hdr.blockWidth == blockWidth
+             && hdr.blockHeight == blockHeight;
+
+      if (ok) {
+        if (dstRowPitch == rowBytes) {
+          ok = std::fread(dstData, rowBytes, blockHeight, f) == blockHeight;
+        } else {
+          for (uint32_t by = 0; by < blockHeight && ok; by++) {
+            ok = std::fread(dstData + static_cast<VkDeviceSize>(by) * dstRowPitch,
+                            rowBytes, 1, f) == 1;
+          }
+        }
+      }
+
+      std::fclose(f);
+      return ok;
+    }
+
+    inline void writeCached(uint64_t hash, uint32_t blockWidth, uint32_t blockHeight,
+                            const uint8_t* dstData, VkDeviceSize dstRowPitch) {
+      const std::string root = cacheRoot();
+      if (root.empty())
+        return;
+
+      char shard[16];
+      std::snprintf(shard, sizeof(shard), "/%02x",
+        static_cast<unsigned>((hash >> 56) & 0xFF));
+      const std::string shardDir = root + shard;
+      makeDir(shardDir);
+
+      char name[64];
+      std::snprintf(name, sizeof(name), "/%016llx.astc",
+        static_cast<unsigned long long>(hash));
+      const std::string finalPath = shardDir + name;
+      const std::string tmpPath = finalPath + ".tmp";
+
+      FILE* f = std::fopen(tmpPath.c_str(), "wb");
+      if (!f)
+        return;
+
+      struct Header {
+        uint32_t magic;
+        uint32_t blockWidth;
+        uint32_t blockHeight;
+        uint32_t version;
+      } hdr = { 0x31414E50u, blockWidth, blockHeight, 1u };
+
+      const size_t rowBytes = static_cast<size_t>(blockWidth) * 16;
+      bool ok = std::fwrite(&hdr, sizeof(hdr), 1, f) == 1;
+      if (ok) {
+        if (dstRowPitch == rowBytes) {
+          ok = std::fwrite(dstData, rowBytes, blockHeight, f) == blockHeight;
+        } else {
+          for (uint32_t by = 0; by < blockHeight && ok; by++) {
+            ok = std::fwrite(dstData + static_cast<VkDeviceSize>(by) * dstRowPitch,
+                             rowBytes, 1, f) == 1;
+          }
+        }
+      }
+
+      std::fclose(f);
+      if (ok) {
+        std::remove(finalPath.c_str());
+        std::rename(tmpPath.c_str(), finalPath.c_str());
+      } else {
+        std::remove(tmpPath.c_str());
+      }
+    }
+
+    /**
+     * \brief Persistent worker thread pool for BC->ASTC transcoding.
+     *
+     * Intentionally heap-leaked singleton so worker threads never deadlock
+     * during Windows/Wine DLL detach (DllMain DLL_PROCESS_DETACH).
+     */
+    class ThreadPool {
+    public:
+      ThreadPool() {
+        uint32_t hw = std::thread::hardware_concurrency();
+        if (hw < 2) hw = 2;
+        if (hw > 8) hw = 8;
+        m_workerCount = hw - 1;
+        m_workers.reserve(m_workerCount);
+        for (uint32_t i = 0; i < m_workerCount; i++) {
+          m_workers.emplace_back([this]() { workerLoop(); });
+        }
+      }
+
+      uint32_t totalThreads() const { return m_workerCount + 1; }
+
+      void dispatch(uint32_t blockHeight, const std::function<void(uint32_t, uint32_t)>& fn) {
+        std::lock_guard<std::mutex> dispatchLock(m_dispatchMutex);
+
+        const uint32_t nThreads = std::min(totalThreads(), blockHeight);
+        const uint32_t rowsPerBand = (blockHeight + nThreads - 1) / nThreads;
+        const uint32_t workerBands = (nThreads > 1) ? (nThreads - 1) : 0;
+
+        {
+          std::lock_guard<std::mutex> lock(m_mutex);
+          m_fn = &fn;
+          m_blockHeight = blockHeight;
+          m_rowsPerBand = rowsPerBand;
+          m_nextBand = 0;
+          m_workerBands = workerBands;
+          m_remaining = workerBands;
+          m_epoch++;
+        }
+
+        if (workerBands > 0)
+          m_cv.notify_all();
+
+        // Calling thread executes the final band directly to avoid idle wait.
+        const uint32_t callerBegin = workerBands * rowsPerBand;
+        if (callerBegin < blockHeight)
+          fn(callerBegin, std::min(callerBegin + rowsPerBand, blockHeight));
+
+        if (workerBands > 0) {
+          std::unique_lock<std::mutex> lock(m_mutex);
+          m_doneCv.wait(lock, [this]() { return m_remaining == 0; });
+        }
+      }
+
+    private:
+      void workerLoop() {
+        uint64_t seenEpoch = 0;
+        while (true) {
+          const std::function<void(uint32_t, uint32_t)>* fn = nullptr;
+          uint32_t byBegin = 0;
+          uint32_t byEnd = 0;
+          {
+            std::unique_lock<std::mutex> lock(m_mutex);
+            m_cv.wait(lock, [this, &seenEpoch]() {
+              return m_epoch != seenEpoch && m_nextBand < m_workerBands;
+            });
+            seenEpoch = m_epoch;
+            const uint32_t band = m_nextBand++;
+            byBegin = band * m_rowsPerBand;
+            byEnd = std::min(byBegin + m_rowsPerBand, m_blockHeight);
+            fn = m_fn;
+          }
+
+          if (fn && byBegin < byEnd)
+            (*fn)(byBegin, byEnd);
+
+          {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (--m_remaining == 0)
+              m_doneCv.notify_one();
+          }
+        }
+      }
+
+      uint32_t m_workerCount = 0;
+      std::vector<std::thread> m_workers;
+      std::mutex m_dispatchMutex;
+      std::mutex m_mutex;
+      std::condition_variable m_cv;
+      std::condition_variable m_doneCv;
+      const std::function<void(uint32_t, uint32_t)>* m_fn = nullptr;
+      uint32_t m_blockHeight = 0;
+      uint32_t m_rowsPerBand = 0;
+      uint32_t m_nextBand = 0;
+      uint32_t m_workerBands = 0;
+      uint32_t m_remaining = 0;
+      uint64_t m_epoch = 0;
+    };
+
+    inline ThreadPool& pool() {
+      static ThreadPool* instance = new ThreadPool();
+      return *instance;
+    }
+
+  } // namespace astc_accel
+
+
   inline void transcodeBcBlocksToAstc(
           BcFormat       bc,
           bool           remapR,
@@ -383,61 +642,57 @@ namespace dxvk::util {
     const VkDeviceSize totalBlocks =
       static_cast<VkDeviceSize>(blockWidth) * blockHeight;
 
-    // Small mips stay serial. Below ~4096 blocks the spawn and join cost
-    // more than the work they would overlap, so the common tiny-mip case
-    // pays nothing for this change. Deliberately an if/else and not an
-    // early return: the periodic stats dumps below must still run for
-    // serial mips or their counters stop advancing and the 1000/10000
-    // block dump periods stop being honest.
-    if (blockHeight < 32 || totalBlocks < 4096) {
+    // Content-addressed disk cache for non-trivial textures (>= 256 blocks = 4 KiB ASTC).
+    // Eliminates repeated CPU BC->ASTC re-encoding across launches.
+    const bool useCache = totalBlocks >= 256 && !astc_accel::cacheRoot().empty();
+    uint64_t cacheHash = 0;
+    if (useCache) {
+      cacheHash = 14695981039346656037ULL;
+      const uint32_t meta[6] = {
+        static_cast<uint32_t>(bc),
+        static_cast<uint32_t>(remapR),
+        static_cast<uint32_t>(remapG),
+        static_cast<uint32_t>(bc6hSigned),
+        width,
+        height
+      };
+      cacheHash = astc_accel::fnv1aUpdate(cacheHash, meta, sizeof(meta));
+      const size_t srcRowBytes = static_cast<size_t>(blockWidth) * blockSizeBytes;
+      for (uint32_t by = 0; by < blockHeight; by++) {
+        cacheHash = astc_accel::fnv1aUpdate(
+          cacheHash,
+          srcData + static_cast<VkDeviceSize>(by) * srcBlockPitch,
+          srcRowBytes);
+      }
+      if (astc_accel::readCached(cacheHash, blockWidth, blockHeight, dstData, dstRowPitch)) {
+        return;
+      }
+    }
+
+    // Small mips stay serial; larger mips dispatch across the persistent worker pool
+    // (microsecond wake overhead vs millisecond std::thread spawn/join per texture).
+    if (blockHeight < 16 || totalBlocks < 512) {
       encodeBand(0, blockHeight);
     } else {
-      uint32_t threadCount = std::thread::hardware_concurrency();
+      std::function<void(uint32_t, uint32_t)> bandFn = encodeBand;
+      astc_accel::pool().dispatch(blockHeight, bandFn);
+    }
 
-      if (threadCount < 2)
-        threadCount = 2;
-      if (threadCount > 8)
-        threadCount = 8;
-      if (threadCount > blockHeight)
-        threadCount = blockHeight;
-
-      const uint32_t rowsPerBand = (blockHeight + threadCount - 1) / threadCount;
-
-      std::vector<std::thread> workers;
-      workers.reserve(threadCount);
-
-      for (uint32_t t = 0; t < threadCount; t++) {
-        const uint32_t byBegin = t * rowsPerBand;
-
-        if (byBegin >= blockHeight)
-          break;
-
-        workers.emplace_back(encodeBand, byBegin,
-          std::min(byBegin + rowsPerBand, blockHeight));
-      }
-
-      for (auto& worker : workers)
-        worker.join();
+    if (useCache) {
+      astc_accel::writeCached(cacheHash, blockWidth, blockHeight, dstData, dstRowPitch);
     }
 
     // Periodic stats dumps. This is the one function both callers reach —
     // transcodeBcToAstc() (DXGI) and the VkFormat transcodeBcToAstcAlloc()
     // both end here, whereas the VkFormat overload skips transcodeBcToAstc()
     // entirely — so it is the only place that reports every transcode.
-    //
-    // Both dumps used to sit behind #ifndef NDEBUG, so -Db_ndebug=true
-    // compiled them out of the release build; the astcStats one also lived
-    // in encodeAstcImage4x4, which has no production caller at all, so it
-    // never ran in any build. The counters always run so the periods stay
-    // honest, while the prints are gated on the log level so an ordinary run
-    // pays only the increments.
     if (bc == BcFormat::BC7) {
-      static uint32_t bc7CallCount = 0;
+      static std::atomic<uint32_t> bc7CallCount{0};
       if (++bc7CallCount % 1000 == 0 && Logger::logLevel() >= LogLevel::Debug)
         bc7Stats().dump();
     }
 
-    static uint32_t astcCallCount = 0;
+    static std::atomic<uint32_t> astcCallCount{0};
     if (++astcCallCount % 10000 == 0 && Logger::logLevel() >= LogLevel::Debug)
       astcStats().dump();
   }
