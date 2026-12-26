@@ -44,8 +44,14 @@ namespace dxvk {
             "DXGI_FORMAT=", m_desc.Format, " → ASTC_4x4"));
         }
         formatInfo.Format = astcFormat;
-        formatFamily.FormatCount = 1;
-        formatFamily.Formats[0] = astcFormat;
+        DXGI_VK_FORMAT_FAMILY astcFamily;
+        astcFamily.Add(astcFormat);
+        for (UINT i = 0; i < formatFamily.FormatCount; i++) {
+          VkFormat mapped = util::bcToAstcFormat(formatFamily.Formats[i]);
+          if (mapped != VK_FORMAT_UNDEFINED)
+            astcFamily.Add(mapped);
+        }
+        formatFamily = astcFamily;
         // panDXVK: m_transcodedFormat is intentionally NOT set here.
         // The remap only takes effect once we know the texture will own a
         // real VkImage (map mode != STAGING). Staging resources stay pure
@@ -421,6 +427,19 @@ namespace dxvk {
     DXGI_VK_FORMAT_MODE formatMode = GetFormatMode();
     DXGI_VK_FORMAT_INFO viewFormat = m_device->LookupFormat(Format,        formatMode);
     DXGI_VK_FORMAT_INFO baseFormat = m_device->LookupFormat(m_desc.Format, formatMode);
+
+    if (m_device->GetDXVKDevice()->adapter()->isPanVkTranscode()) {
+      if (util::isBcFormat(Format)) {
+        VkFormat astcView = util::bcToAstcFormat(Format);
+        if (astcView != VK_FORMAT_UNDEFINED)
+          viewFormat.Format = astcView;
+      }
+      if (util::isBcFormat(m_desc.Format)) {
+        VkFormat astcBase = util::bcToAstcFormat(m_desc.Format);
+        if (astcBase != VK_FORMAT_UNDEFINED)
+          baseFormat.Format = astcBase;
+      }
+    }
 
     // Check whether the plane index is valid for the given format
     uint32_t planeCount = GetPlaneCount();

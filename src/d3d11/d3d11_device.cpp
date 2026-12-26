@@ -12,6 +12,7 @@
 #include "d3d11_context_def.h"
 #include "d3d11_context_imm.h"
 #include "d3d11_device.h"
+#include "../util/util_bc_to_astc.h"
 #include "d3d11_fence.h"
 #include "d3d11_input_layout.h"
 #include "d3d11_interop.h"
@@ -2095,10 +2096,17 @@ namespace dxvk {
       return E_FAIL;
 
     // Query Vulkan format properties and supported features for it
-    const DxvkFormatInfo* fmtProperties = imageFormatInfo(fmtMapping.Format);
+    VkFormat queryFormat = fmtMapping.Format;
+    if (m_dxvkAdapter->isPanVkTranscode() && util::isBcFormat(Format)) {
+      VkFormat astcFormat = util::bcToAstcFormat(Format);
+      if (astcFormat != VK_FORMAT_UNDEFINED)
+        queryFormat = astcFormat;
+    }
 
-    VkFormatProperties fmtSupport = fmtMapping.Format != VK_FORMAT_UNDEFINED
-      ? m_dxvkAdapter->formatProperties(fmtMapping.Format)
+    const DxvkFormatInfo* fmtProperties = imageFormatInfo(queryFormat);
+
+    VkFormatProperties fmtSupport = queryFormat != VK_FORMAT_UNDEFINED
+      ? m_dxvkAdapter->formatProperties(queryFormat)
       : VkFormatProperties();
 
     VkFormatFeatureFlags bufFeatures = fmtSupport.bufferFeatures;
